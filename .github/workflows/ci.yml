@@ -168,12 +168,12 @@ jobs:
             curl -fsS http://127.0.0.1/api/v1/health | grep -q '"status":"ok"'
             curl -fsS http://127.0.0.1/api/v1/meta | grep -q '"setup_required":true'
             echo "=== Testing live 1-click self-update via docker-proxy ==="
-            UPDATER_ID=$(docker compose --project-directory /tmp/originlabs-ci-install -f /tmp/originlabs-ci-install/compose.prod.yml \
+            UPDATER_ID=$(sudo docker compose --project-directory /tmp/originlabs-ci-install -f /tmp/originlabs-ci-install/compose.prod.yml \
               exec -T api python -c "from app.modules.system.updater import trigger_self_update; r = trigger_self_update('0.1.4', target_image_override='originlabs:ci'); print(r.updater_container_id)")
             echo "Launched updater container: ${UPDATER_ID}"
-            UPDATER_RC=$(docker wait "${UPDATER_ID}")
-            docker logs "${UPDATER_ID}" || true
-            docker rm -f "${UPDATER_ID}" >/dev/null 2>&1 || true
+            UPDATER_RC=$(sudo docker wait "${UPDATER_ID}")
+            sudo docker logs "${UPDATER_ID}" || true
+            sudo docker rm -f "${UPDATER_ID}" >/dev/null 2>&1 || true
             test "${UPDATER_RC}" -eq 0
             for i in $(seq 1 30); do
               if curl -fsS http://127.0.0.1/api/v1/health | grep -q '"status":"ok"'; then
@@ -186,9 +186,10 @@ jobs:
           smoke_rc=$?
           cat /tmp/smoke.log
           if [ "$smoke_rc" -ne 0 ]; then
-            docker compose --project-directory /tmp/originlabs-ci-install -f /tmp/originlabs-ci-install/compose.prod.yml ps -a || true
-            docker compose --project-directory /tmp/originlabs-ci-install -f /tmp/originlabs-ci-install/compose.prod.yml logs --tail=40 || true
-            last_err=$(grep -v '^[[:space:]]*$' /tmp/smoke.log | tail -n 1 || true)
+            sudo cat /tmp/originlabs-ci-install/updater.log || true
+            sudo docker compose --project-directory /tmp/originlabs-ci-install -f /tmp/originlabs-ci-install/compose.prod.yml ps -a || true
+            sudo docker compose --project-directory /tmp/originlabs-ci-install -f /tmp/originlabs-ci-install/compose.prod.yml logs --tail=40 || true
+            last_err=$(grep -v '^[[:space:]]*$' /tmp/smoke.log | tail -n 4 | tr '\n' '|' || true)
             echo "::error::${last_err:-Smoke test failed}"
           fi
           exit "$smoke_rc"
