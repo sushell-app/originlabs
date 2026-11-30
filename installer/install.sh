@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# OriginLabs 1-Command Installer (v0.1.3)
+# OriginLabs 1-Command Installer (v0.1.4)
 # No requiere Python en el host; toda la plataforma corre en Docker.
 
 MIN_CPU_CORES=2

@@ -1,5 +1,6 @@
 """Detached Docker Compose self-updater launcher for 1-click instance upgrades."""
 
+import contextlib
 import re
 import socket
 import uuid
@@ -13,35 +14,64 @@ from app.core.config import get_settings
 
 DEFAULT_IMAGE_REPO = "ghcr.io/sushell-app/originlabs"
 UPDATER_CLI_IMAGE = "docker:27-cli"
+LABEL_UPDATER = "originlabs.updater"
 
 _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
 _IMAGE_REPO_RE = re.compile(r"^[a-z0-9][a-z0-9./_-]{1,180}$")
+_IMAGE_OVERRIDE_RE = re.compile(r"^[a-z0-9][a-z0-9./_:-]{1,220}$")
 _PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _FORBIDDEN_PATH_CHARS = set(";&|`$><\n\r\t\0'\" ")
 
-_UPDATER_SCRIPT = """sleep 2
-docker pull "$ORIGINLABS_TARGET_IMAGE"
-ENV_FILE="$ORIGINLABS_WORK_DIR/.env"
-if [ -f "$ENV_FILE" ]; then
-  if grep -q '^ORIGINLABS_IMAGE=' "$ENV_FILE"; then
-    sed -i "s|^ORIGINLABS_IMAGE=.*|ORIGINLABS_IMAGE=$ORIGINLABS_TARGET_IMAGE|" "$ENV_FILE"
-  else
-    printf '\\nORIGINLABS_IMAGE=%s\\n' "$ORIGINLABS_TARGET_IMAGE" >> "$ENV_FILE"
+_UPDATER_SCRIPT = """LOG_FILE="$ORIGINLABS_WORK_DIR/updater.log"
+RC_FILE="/tmp/updater.rc"
+run_update() {
+  set -eu
+  sleep 2
+  echo "[updater] Starting update to $ORIGINLABS_TARGET_IMAGE"
+  case "$ORIGINLABS_TARGET_IMAGE" in
+    */*) docker pull "$ORIGINLABS_TARGET_IMAGE" ;;
+    *)
+      docker image inspect "$ORIGINLABS_TARGET_IMAGE" >/dev/null 2>&1 \\
+        || docker pull "$ORIGINLABS_TARGET_IMAGE"
+      ;;
+  esac
+  ENV_FILE="$ORIGINLABS_WORK_DIR/.env"
+  PREV_IMAGE=""
+  if [ -f "$ENV_FILE" ]; then
+    PREV_IMAGE="$(grep -E '^ORIGINLABS_IMAGE=' "$ENV_FILE" | head -n 1 | cut -d= -f2- || true)"
+    if grep -q '^ORIGINLABS_IMAGE=' "$ENV_FILE"; then
+      sed -i "s|^ORIGINLABS_IMAGE=.*|ORIGINLABS_IMAGE=$ORIGINLABS_TARGET_IMAGE|" "$ENV_FILE"
+    else
+      printf '\\nORIGINLABS_IMAGE=%s\\n' "$ORIGINLABS_TARGET_IMAGE" >> "$ENV_FILE"
+    fi
+    if ! grep -q '^DOCKER_HOST=' "$ENV_FILE"; then
+      printf 'DOCKER_HOST=%s\\n' "$DOCKER_HOST" >> "$ENV_FILE"
+    fi
   fi
-  if ! grep -q '^DOCKER_HOST=' "$ENV_FILE"; then
-    printf 'DOCKER_HOST=%s\\n' "$DOCKER_HOST" >> "$ENV_FILE"
+  docker compose -p "$ORIGINLABS_PROJECT" --project-directory "$ORIGINLABS_WORK_DIR" \\
+    -f "$ORIGINLABS_COMPOSE_FILE" stop api worker || true
+  docker compose -p "$ORIGINLABS_PROJECT" --project-directory "$ORIGINLABS_WORK_DIR" \\
+    -f "$ORIGINLABS_COMPOSE_FILE" rm -f api worker || true
+  if ! docker compose -p "$ORIGINLABS_PROJECT" --project-directory "$ORIGINLABS_WORK_DIR" \\
+    -f "$ORIGINLABS_COMPOSE_FILE" up -d --no-build --no-deps --force-recreate api worker; then
+    echo "[updater][ERROR] Recreate failed; rolling back to ${PREV_IMAGE:-previous}"
+    if [ -n "$PREV_IMAGE" ] && [ -f "$ENV_FILE" ]; then
+      sed -i "s|^ORIGINLABS_IMAGE=.*|ORIGINLABS_IMAGE=$PREV_IMAGE|" "$ENV_FILE"
+    fi
+    docker compose -p "$ORIGINLABS_PROJECT" --project-directory "$ORIGINLABS_WORK_DIR" \\
+      -f "$ORIGINLABS_COMPOSE_FILE" up -d --no-build --no-deps api worker || true
+    exit 1
   fi
-fi
-docker compose -p "$ORIGINLABS_PROJECT" --project-directory "$ORIGINLABS_WORK_DIR" \\
-  -f "$ORIGINLABS_COMPOSE_FILE" stop api worker || true
-docker compose -p "$ORIGINLABS_PROJECT" --project-directory "$ORIGINLABS_WORK_DIR" \\
-  -f "$ORIGINLABS_COMPOSE_FILE" rm -f api worker || true
-docker compose -p "$ORIGINLABS_PROJECT" --project-directory "$ORIGINLABS_WORK_DIR" \\
-  -f "$ORIGINLABS_COMPOSE_FILE" up -d --no-build --no-deps --force-recreate api worker
-docker compose -p "$ORIGINLABS_PROJECT" --project-directory "$ORIGINLABS_WORK_DIR" \\
-  -f "$ORIGINLABS_COMPOSE_FILE" restart caddy || true
-docker compose -p "$ORIGINLABS_PROJECT" --project-directory "$ORIGINLABS_WORK_DIR" \\
-  -f "$ORIGINLABS_COMPOSE_FILE" ps
+  docker compose -p "$ORIGINLABS_PROJECT" --project-directory "$ORIGINLABS_WORK_DIR" \\
+    -f "$ORIGINLABS_COMPOSE_FILE" restart caddy || true
+  docker compose -p "$ORIGINLABS_PROJECT" --project-directory "$ORIGINLABS_WORK_DIR" \\
+    -f "$ORIGINLABS_COMPOSE_FILE" ps
+  echo "[updater] Update completed successfully."
+}
+(
+  if run_update; then echo 0 > "$RC_FILE"; else echo 1 > "$RC_FILE"; fi
+) 2>&1 | tee "$LOG_FILE"
+exit "$(cat "$RC_FILE" 2>/dev/null || echo 1)"
 """
 
 
@@ -54,6 +84,17 @@ class SelfUpdateLaunchResult:
     updater_container_id: str
     project_name: str
     working_dir: str
+
+
+@dataclass(frozen=True, slots=True)
+class UpdaterStatusLog:
+    """Latest detached updater container status and captured output logs."""
+
+    found: bool
+    container_name: str | None
+    status: str | None
+    exit_code: int | None
+    logs: str
 
 
 def validate_target_version(version: str) -> str:
@@ -80,6 +121,7 @@ def build_updater_container_spec(
     image_repo: str = DEFAULT_IMAGE_REPO,
     docker_host: str = "tcp://docker-proxy:2375",
     nonce: str | None = None,
+    target_image_override: str | None = None,
 ) -> dict[str, Any]:
     """Build hardened detached Docker Compose updater container specification."""
     clean_version = validate_target_version(target_version)
@@ -93,16 +135,27 @@ def build_updater_container_spec(
     if not _PROJECT_RE.match(clean_project):
         raise ValueError("Nombre de proyecto Docker Compose inválido.")
 
+    if target_image_override is not None:
+        clean_override = target_image_override.strip()
+        if not _IMAGE_OVERRIDE_RE.match(clean_override):
+            raise ValueError("Imagen destino de actualización inválida.")
+        target_image = clean_override
+    else:
+        target_image = f"{clean_repo}:{clean_version}"
+
     short_nonce = (nonce or uuid.uuid4().hex[:8]).lower()
-    target_image = f"{clean_repo}:{clean_version}"
 
     return {
         "image": UPDATER_CLI_IMAGE,
         "name": f"originlabs-updater-{short_nonce}",
         "detach": True,
-        "auto_remove": True,
+        "auto_remove": False,
         "network": "originlabs_net",
         "volumes": {clean_workdir: {"bind": clean_workdir, "mode": "rw"}},
+        "labels": {
+            LABEL_UPDATER: "true",
+            "originlabs.target_version": clean_version,
+        },
         "environment": {
             "DOCKER_HOST": docker_host,
             "ORIGINLABS_TARGET_IMAGE": target_image,
@@ -144,10 +197,21 @@ def _discover_compose_context(client: Any) -> tuple[str, str, str]:
     return project_name, working_dir, compose_file
 
 
+def _cleanup_previous_updaters(client: Any) -> None:
+    """Remove exited updater helper containers before starting a new update."""
+    with contextlib.suppress(DockerException):
+        previous = client.containers.list(all=True, filters={"label": f"{LABEL_UPDATER}=true"})
+        for item in previous:
+            if item.status != "running":
+                with contextlib.suppress(DockerException):
+                    item.remove(force=True)
+
+
 def trigger_self_update(
     target_version: str,
     *,
     image_repo: str = DEFAULT_IMAGE_REPO,
+    target_image_override: str | None = None,
 ) -> SelfUpdateLaunchResult:
     """Pull helper CLI image and launch detached container to upgrade OriginLabs."""
     settings = get_settings()
@@ -169,7 +233,10 @@ def trigger_self_update(
         project_name=project_name,
         image_repo=image_repo,
         docker_host=settings.docker_host,
+        target_image_override=target_image_override,
     )
+
+    _cleanup_previous_updaters(client)
 
     try:
         try:
@@ -186,4 +253,47 @@ def trigger_self_update(
         updater_container_id=str(container.id),
         project_name=project_name,
         working_dir=working_dir,
+    )
+
+
+def get_latest_updater_log() -> UpdaterStatusLog:
+    """Read status and recent logs from the latest detached updater container."""
+    try:
+        client = docker.from_env()
+        containers = client.containers.list(all=True, filters={"label": f"{LABEL_UPDATER}=true"})
+    except DockerException as exc:
+        return UpdaterStatusLog(
+            found=False,
+            container_name=None,
+            status="unavailable",
+            exit_code=None,
+            logs=f"Docker daemon no disponible: {exc}",
+        )
+
+    if not containers:
+        return UpdaterStatusLog(
+            found=False,
+            container_name=None,
+            status=None,
+            exit_code=None,
+            logs="",
+        )
+
+    latest = max(containers, key=lambda c: str(c.attrs.get("Created", "")))
+    with contextlib.suppress(DockerException):
+        latest.reload()
+
+    state = latest.attrs.get("State", {})
+    raw_exit = state.get("ExitCode") if isinstance(state, dict) else None
+    exit_code = int(raw_exit) if isinstance(raw_exit, int) else None
+    raw_logs = ""
+    with contextlib.suppress(DockerException):
+        raw_logs = latest.logs(tail=80).decode("utf-8", errors="replace")
+
+    return UpdaterStatusLog(
+        found=True,
+        container_name=str(latest.name),
+        status=str(latest.status),
+        exit_code=exit_code,
+        logs=raw_logs.strip(),
     )

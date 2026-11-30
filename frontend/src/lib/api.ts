@@ -997,3 +997,15 @@ export function testSmtpConfig(toEmail?: string): Promise<SmtpTestResponse> {
     body: JSON.stringify(toEmail?.trim() ? { to_email: toEmail.trim() } : {}),
   });
 }
+
+export interface UpdaterLogResponse {
+  found: boolean;
+  container_name: string | null;
+  status: string | null;
+  exit_code: number | null;
+  logs: string;
+}
+
+export function getUpdaterLogs(): Promise<UpdaterLogResponse> {
+  return request<UpdaterLogResponse>("/system/updates/logs");
+}

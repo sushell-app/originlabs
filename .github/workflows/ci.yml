@@ -167,6 +167,21 @@ jobs:
             curl -fsS http://127.0.0.1/ | grep -q "OriginLabs"
             curl -fsS http://127.0.0.1/api/v1/health | grep -q '"status":"ok"'
             curl -fsS http://127.0.0.1/api/v1/meta | grep -q '"setup_required":true'
+            echo "=== Testing live 1-click self-update via docker-proxy ==="
+            UPDATER_ID=$(docker compose --project-directory /tmp/originlabs-ci-install -f /tmp/originlabs-ci-install/compose.prod.yml \
+              exec -T api python -c "from app.modules.system.updater import trigger_self_update; r = trigger_self_update('0.1.4', target_image_override='originlabs:ci'); print(r.updater_container_id)")
+            echo "Launched updater container: ${UPDATER_ID}"
+            UPDATER_RC=$(docker wait "${UPDATER_ID}")
+            docker logs "${UPDATER_ID}" || true
+            docker rm -f "${UPDATER_ID}" >/dev/null 2>&1 || true
+            test "${UPDATER_RC}" -eq 0
+            for i in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1/api/v1/health | grep -q '"status":"ok"'; then
+                break
+              fi
+              sleep 2
+            done
+            curl -fsS http://127.0.0.1/api/v1/health | grep -q '"status":"ok"'
           ) > /tmp/smoke.log 2>&1
           smoke_rc=$?
           cat /tmp/smoke.log

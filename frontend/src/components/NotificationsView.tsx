@@ -15,6 +15,7 @@ import {
   applySystemUpdate,
   getMeta,
   getSmtpConfig,
+  getUpdaterLogs,
   markAllNotificationsRead,
   markNotificationRead,
   testSmtpConfig,
@@ -24,6 +25,7 @@ import {
   type ReleaseChannel,
   type SmtpConfigPublic,
   type SystemNotificationPublic,
+  type UpdaterLogResponse,
   type UpdateStatusResponse,
 } from "../lib/api";
 
@@ -68,6 +70,9 @@ export default function NotificationsView({
   const [smtpSaving, setSmtpSaving] = useState(false);
   const [smtpTesting, setSmtpTesting] = useState(false);
   const [smtpTestEmail, setSmtpTestEmail] = useState("");
+  const [updaterLog, setUpdaterLog] = useState<UpdaterLogResponse | null>(null);
+  const [showUpdaterLog, setShowUpdaterLog] = useState(false);
+  const [loadingLog, setLoadingLog] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -163,6 +168,19 @@ export default function NotificationsView({
     }
   }
 
+  async function handleLoadUpdaterLog(forceOpen = true) {
+    setLoadingLog(true);
+    try {
+      const log = await getUpdaterLogs();
+      setUpdaterLog(log);
+      if (forceOpen) setShowUpdaterLog(true);
+    } catch (err: unknown) {
+      setError(err instanceof ApiError ? err.detail : "No se pudieron cargar los logs del updater.");
+    } finally {
+      setLoadingLog(false);
+    }
+  }
+
   async function handleApplyUpdate() {
     const target = updateStatus?.latest_available_version;
     if (!target) return;
@@ -179,6 +197,7 @@ export default function NotificationsView({
           const meta = await getMeta();
           if (meta.version === target) {
             await onRefresh();
+            await handleLoadUpdaterLog(false);
             setMessage(`OriginLabs actualizado a v${target} correctamente.`);
             return;
           }
@@ -187,6 +206,7 @@ export default function NotificationsView({
         }
       }
       await onRefresh();
+      await handleLoadUpdaterLog(true);
       setMessage(
         `Actualización a v${target} enviada. Recarga la página si el servicio aún está reiniciando.`
       );
@@ -281,6 +301,17 @@ export default function NotificationsView({
             <RefreshCw className={`h-3.5 w-3.5 ${checking ? "animate-spin" : ""}`} />
             {checking ? "Verificando..." : "Buscar actualizaciones"}
           </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              showUpdaterLog ? setShowUpdaterLog(false) : void handleLoadUpdaterLog(true)
+            }
+            disabled={loadingLog}
+            className="inline-flex items-center gap-2 rounded-lg border border-[#323238] bg-[#1E1E22] hover:bg-[#232329] px-3 py-2 text-xs font-medium text-[#D4D4D8] transition-colors"
+          >
+            {loadingLog ? "Cargando..." : showUpdaterLog ? "Ocultar log" : "Ver log updater"}
+          </button>
         </div>
       </div>
 
@@ -296,12 +327,33 @@ export default function NotificationsView({
         </div>
       )}
 
+      {showUpdaterLog && updaterLog && (
+        <section className="rounded-xl border border-[#26262B] bg-[#141417] p-4 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-medium text-[#F4F4F6]">
+              Última ejecución del updater{" "}
+              {updaterLog.container_name ? `(${updaterLog.container_name})` : ""}
+            </span>
+            <span className="text-[#A1A1AA]">
+              {updaterLog.found
+                ? `Estado: ${updaterLog.status ?? "desconocido"} · Exit: ${updaterLog.exit_code ?? "-"}`
+                : "Sin ejecuciones recientes"}
+            </span>
+          </div>
+          {updaterLog.logs && (
+            <pre className="rounded-lg bg-[#0F0F12] border border-[#26262B] p-3 text-[11px] font-mono text-[#D4D4D8] max-h-52 overflow-y-auto whitespace-pre-wrap">
+              {updaterLog.logs}
+            </pre>
+          )}
+        </section>
+      )}
+
       {/* Estado de versión */}
       <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="rounded-xl border border-[#2D2D32] bg-[#1E1E21] p-4">
           <p className="text-xs text-[#A1A1AA]">Versión instalada</p>
           <p className="text-xl font-semibold text-[#F4F4F6] mt-2 tabular-nums">
-            {updateStatus?.current_version ?? "0.1.2"}
+            {updateStatus?.current_version ?? "0.1.4"}
           </p>
           <p className="text-[11px] text-[#71717A] mt-1 capitalize">
             Canal: {updateStatus?.channel ?? "stable"}

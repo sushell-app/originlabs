@@ -44,6 +44,7 @@ from app.modules.system.schemas import (
     SystemNotificationPublic,
     UpdateApplyRequest,
     UpdateApplyResponse,
+    UpdaterLogResponse,
     UpdateSettingsRequest,
     UpdateStatusResponse,
 )
@@ -53,7 +54,11 @@ from app.modules.system.smtp import (
     send_smtp_email_sync,
     validate_smtp_host,
 )
-from app.modules.system.updater import trigger_self_update, validate_target_version
+from app.modules.system.updater import (
+    get_latest_updater_log,
+    trigger_self_update,
+    validate_target_version,
+)
 from app.modules.system.updates import (
     check_for_updates,
     get_or_create_update_state,
@@ -268,6 +273,21 @@ async def apply_system_update(
             f"Actualizando a v{launch.target_version}. El servidor se reiniciará en unos "
             "segundos."
         ),
+    )
+
+
+@system_router.get("/updates/logs", response_model=UpdaterLogResponse)
+async def get_update_logs(
+    _: User = Depends(require_instance_admin),
+) -> UpdaterLogResponse:
+    """Return status and logs of the latest detached updater container."""
+    info = await asyncio.to_thread(get_latest_updater_log)
+    return UpdaterLogResponse(
+        found=info.found,
+        container_name=info.container_name,
+        status=info.status,
+        exit_code=info.exit_code,
+        logs=info.logs,
     )
 
 

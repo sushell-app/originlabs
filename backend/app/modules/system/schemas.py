@@ -234,3 +234,13 @@ class SmtpTestResponse(BaseModel):
     detail: str
     sent_to: str
     tested_at: datetime
+
+
+class UpdaterLogResponse(BaseModel):
+    """Latest detached updater container status and logs."""
+
+    found: bool
+    container_name: str | None
+    status: str | None
+    exit_code: int | None
+    logs: str

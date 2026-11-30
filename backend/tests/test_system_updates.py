@@ -75,10 +75,12 @@ def test_updater_container_spec_validation_and_security() -> None:
         nonce="deadbeef",
     )
     assert spec["name"] == "originlabs-updater-deadbeef"
-    assert spec["auto_remove"] is True
+    assert spec["auto_remove"] is False
+    assert spec["labels"]["originlabs.updater"] == "true"
     assert spec["environment"]["DOCKER_HOST"] == "tcp://docker-proxy:2375"
     assert spec["environment"]["ORIGINLABS_TARGET_IMAGE"] == f"{DEFAULT_IMAGE_REPO}:0.1.1"
     assert "--no-deps" in spec["command"][-1]
+    assert "PREV_IMAGE" in spec["command"][-1]
 
     with pytest.raises(ValueError):
         validate_target_version("0.1.1; rm -rf /")
