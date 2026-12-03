@@ -9,7 +9,7 @@ COPY frontend/src ./src
 RUN npm run build
 
 # Stage 2: Unified Python 3.12 runtime serving FastAPI API + built SPA frontend
-FROM python:3.12-slim AS runtime
+FROM python:3.15-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
